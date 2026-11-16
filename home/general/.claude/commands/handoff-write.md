@@ -1,7 +1,7 @@
 ---
 description: Write a session handoff onto this branch's scratch shelf for the next session.
 argument-hint: What the next session will focus on
-disable-model-invocation: true
+disable-model-invocation: false
 allowed-tools: Bash(~/.claude/skills/dewey-decimal/shelf.sh:*)
 ---
 
