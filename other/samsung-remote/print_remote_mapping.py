@@ -23,6 +23,7 @@ LABEL_COLOR = "\033[97m"    # bright white
 TITLE_COLOR = "\033[1;35m"  # bold magenta
 FRAME_COLOR = "\033[94m"    # bright blue
 ACTION_COLOR = "\033[92m"   # bright green
+DISABLED_COLOR = "\033[90m"  # dim grey
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -114,8 +115,10 @@ def label_value(label: str, value: int, width: int) -> list[tuple[str, str | Non
     return [(label, LABEL_COLOR), (" " * gap, None), (text_value, ACTION_COLOR)]
 
 
-def action_row(text: str) -> list[tuple[str, str | None]]:
-    return [(text, ACTION_COLOR)]
+def action_row(
+    text: str, color: str = ACTION_COLOR
+) -> list[tuple[str, str | None]]:
+    return [(text, color)]
 
 
 def build_lines(colors: bool) -> list[str]:
@@ -134,7 +137,15 @@ def build_lines(colors: bool) -> list[str]:
     # Top row: Power, mic hole, Voice/Mic.
     canvas.box(2, 15, 11, [label_value("Power", 2, 11)])
     canvas.put(3, 38, "·", SHAPE_COLOR)
-    canvas.box(2, 52, 11, [label_value("Mic", 160, 11)])
+    canvas.box(
+        2,
+        49,
+        17,
+        [
+            label_value("Mic", 160, 17),
+            action_row("→ Lock screen"),
+        ],
+    )
 
     # Navigation circle.
     canvas.box(
@@ -183,7 +194,7 @@ def build_lines(colors: bool) -> list[str]:
         22,
         [
             label_value("Prime Video", 244, 22),
-            action_row("→ Lock screen"),
+            action_row("→ disabled", DISABLED_COLOR),
         ],
     )
     canvas.box(
@@ -192,7 +203,7 @@ def build_lines(colors: bool) -> list[str]:
         22,
         [
             label_value("Disney+", 223, 22),
-            action_row("→ Space bar"),
+            action_row("→ Redshift"),
         ],
     )
 
