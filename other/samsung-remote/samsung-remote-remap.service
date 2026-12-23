@@ -1,0 +1,13 @@
+[Unit]
+Description=Samsung Smart Control button remapper
+After=bluetooth.service
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/.local/bin/samsung-remote-remap.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
