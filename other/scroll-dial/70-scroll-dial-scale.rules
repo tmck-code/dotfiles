@@ -1,0 +1,3 @@
+# Start the scroll scaler whenever the dial's event node appears. The exact name
+# match excludes the script's own "Full Scroll Dial Mouse (scaled)" clone.
+ACTION=="add", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Full Scroll Dial Mouse", TAG+="systemd", ENV{SYSTEMD_WANTS}+="scroll-dial-scale.service"

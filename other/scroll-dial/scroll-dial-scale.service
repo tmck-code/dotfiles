@@ -1,0 +1,15 @@
+[Unit]
+Description=Scale the Full Scroll Dial Mouse's scroll speed
+Documentation=file:///usr/local/bin/scroll-dial-scale
+# Started by 70-scroll-dial-scale.rules whenever the dial connects; the script
+# exits 0 when the dial disconnects or is absent.
+
+[Service]
+ExecStart=/usr/local/bin/scroll-dial-scale 15
+Restart=on-failure
+RestartSec=2
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
