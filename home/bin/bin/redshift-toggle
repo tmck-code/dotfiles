@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+
+STATE_FPATH="$HOME/bin/.redshift-state.txt"
+
+REDSHIFT_TEMP="2600K"
+REDSHIFT_STATE=$(cat "$STATE_FPATH" 2>/dev/null)
+
+[ -f "$STATE_FPATH" ] || echo "off" > "$STATE_FPATH"
+
+if [ "$REDSHIFT_STATE" == "off" ]; then
+    redshift -PO $REDSHIFT_TEMP
+    echo "on" > "$STATE_FPATH"
+else
+    redshift -x
+    echo "off" > "$STATE_FPATH"
+fi
