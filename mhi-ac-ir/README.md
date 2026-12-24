@@ -1,6 +1,6 @@
 # MHI ZSA aircon via Tiqiaa USB IR dongle
 
-Status (2026-12-25): working end-to-end for power/mode/fan frames; temp encoding needs one clean follow-up test. Branch: `mhi-ac-ir`.
+Status (2026-12-25): working end-to-end; power, mode, temperature and fan encoding verified over IR. Branch: `mhi-ac-ir`.
 
 ## Hardware
 - AC: Mitsubishi Heavy Industries **SRK50ZSA-W** (R32, 2022), remote **RLA502A720**.
@@ -28,7 +28,8 @@ Status (2026-12-25): working end-to-end for power/mode/fan frames; temp encoding
 - Power OFF (`52aec31ae5fe01f807ff00ff00f708ff007f80`) -> AC turned off.
 - 26 -> 24 and 25 -> 24 (fan auto) transmitted & acknowledged; AC gave double beeps.
 - MHI manual: double beep (PipPip) is **normal** when preset temp is 24 C, or AUTO mode, or auto airflow is selected. All sends used fan Auto and/or 24, so double beeps were expected, not an error.
-- Next test: cool 26 C **fan Low** (expect single beep), then cool 24 C **fan Low** (expect double beep for 24) to confirm temperature encoding cleanly.
+- Confirmed temperature/fan encoding cleanly: cool 26 C **fan Low** -> **single** beep, then cool 24 C **fan Low** -> **double** beep. Matches the MHI manual rule exactly (double/PipPip only when temp=24, AUTO mode, or auto airflow).
+- Not yet exercised over IR: heat/dry/fan_only modes, swing (UD/LR), presets, LED/auto-clean. The frame builder supports them; send with matching CLI flags when needed.
 
 ## Usage
 Dry run (no USB):
