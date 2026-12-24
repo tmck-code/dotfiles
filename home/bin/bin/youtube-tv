@@ -1,0 +1,38 @@
+#!/bin/bash
+
+# Open the YouTube TV app (youtube.com/tv) in Chrome so an Android phone can
+# cast to this PC. YouTube only serves the TV app to a TV user agent.
+#
+# A separate Chrome profile is used so that:
+#   - the TV user agent does not affect normal browsing
+#   - the flags take effect even when Chrome is already running
+#
+# Pair the phone once: TV app Settings -> "Link with TV code", then on the
+# phone: YouTube -> cast icon -> "Link with TV code".
+
+set -euo pipefail
+
+USER_AGENT="${YOUTUBE_TV_UA:-Mozilla/5.0 (SMART-TV; Linux; Tizen 5.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/5.0 NotATV/1.0 TV Safari/538.1}"
+PROFILE_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/youtube-tv-chrome"
+
+BROWSER_BIN=''
+for candidate in google-chrome-stable google-chrome chromium chromium-browser; do
+  if command -v "$candidate" > /dev/null; then
+    BROWSER_BIN="$candidate"
+    break
+  fi
+done
+
+if [[ -z "$BROWSER_BIN" ]]; then
+  echo 'youtube-tv: no Chrome or Chromium binary found' >&2
+  exit 1
+fi
+
+exec "$BROWSER_BIN" \
+  --user-data-dir="$PROFILE_DIR" \
+  --user-agent="$USER_AGENT" \
+  --no-first-run \
+  --no-default-browser-check \
+  --start-fullscreen \
+  --app=https://www.youtube.com/tv \
+  "$@"
