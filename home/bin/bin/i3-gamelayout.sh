@@ -59,15 +59,15 @@ TL_HEIGHT=700
 BL_HEIGHT=$((SCREEN_HEIGHT - TL_HEIGHT - I3STATUS_HEIGHT))
 
 # add terminal in the top left corner
-if ! i3-client grab --grab --exists "ghostty"; then
-  echo "Could not find ghostty window"
-  i3-msg 'exec ghostty'
-  wait_for_window "ghostty"
-fi
-# make terminal floating
-i3-msg [class="ghostty"] floating enable
-i3-msg [class="ghostty"] resize set $GAME_X $TL_HEIGHT
-i3-msg [class="ghostty"] move position -- '0' '0'
+# if ! i3-client grab --grab --exists "ghostty"; then
+#   echo "Could not find ghostty window"
+#   i3-msg 'exec ghostty'
+#   wait_for_window "ghostty"
+# fi
+# # make terminal floating
+# i3-msg [class="ghostty"] floating enable
+# i3-msg [class="ghostty"] resize set $GAME_X $TL_HEIGHT
+# i3-msg [class="ghostty"] move position -- '0' '0'
 
 # add obs in the bottom left corner
 if ! i3-client grab --grab --exists "obs"; then

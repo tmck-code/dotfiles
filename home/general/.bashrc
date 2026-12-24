@@ -47,13 +47,13 @@ export CLAUDE_CODE_TMUX_TRUECOLOR=1
 
 # NVM lazy-load shim: stub functions source nvm.sh on first use.
 # This allows each pane to start up in <1ms, avoiding the ~500 ms cost to load nvm.sh
-for cmd in nvm node npm npx; do
-  eval "$cmd() {
-    unset -f nvm node npm npx
-    [ -s \"\$NVM_DIR/nvm.sh\" ] && . \"\$NVM_DIR/nvm.sh\"
-    $cmd \"\$@\"
-  }"
-done
+# for cmd in nvm node npm npx; do
+#   eval "$cmd() {
+#     unset -f nvm node npm npx
+#     [ -s \"\$NVM_DIR/nvm.sh\" ] && . \"\$NVM_DIR/nvm.sh\"
+#     $cmd \"\$@\"
+#   }"
+# done
 
 # Function to shorten the current directory
 short_pwd() {
@@ -224,3 +224,7 @@ if [ -z "${SSH_CONNECTION:-}" ]; then
     fortune | pokesay -jCubFI -w 40
   fi
 fi
+
+# opencode
+export PATH=/home/freman/.opencode/bin:$PATH
+# export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/docker.sock

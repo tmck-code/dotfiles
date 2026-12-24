@@ -37,6 +37,7 @@ function convert() {
     echo -e "    duration ${FG_BLUE}$durationArg${RESET}"
   fi
 
+  # -b:v   36M \
   ffpb -y \
     -r         60 \
     -i         "$infpath" \
@@ -44,7 +45,7 @@ function convert() {
     $durationArg \
     -vcodec    dnxhd \
     -profile:v dnxhr_hq \
-    -an -b:v   36M \
+    -an \
     -pix_fmt   yuv422p \
     -f         mov \
     -r         60 \
