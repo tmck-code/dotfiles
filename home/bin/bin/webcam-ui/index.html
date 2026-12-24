@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#08080a">
+  <title>webcam</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="app is-idle" id="app" data-mode="live">
+    <video id="video" playsinline preload="metadata"></video>
+
+    <div class="stage" id="stage" hidden>
+      <div class="stage__spinner" id="spinner" aria-hidden="true"></div>
+      <p class="stage__title" id="stageTitle">Connecting to live stream</p>
+      <p class="stage__hint" id="stageHint">Waiting for the stream to come online.</p>
+      <div class="stage__progress" id="stageProgress" hidden><span id="stageProgressBar"></span></div>
+      <div class="stage__actions">
+        <button class="btn btn--solid" id="retryBtn" type="button">Retry</button>
+        <a class="btn btn--ghost" id="builtinBtn" href="#" target="_blank" rel="noreferrer" hidden>Open MediaMTX player</a>
+      </div>
+    </div>
+
+    <button class="big-play" id="bigPlay" type="button" aria-label="Play" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+    </button>
+
+    <header class="topbar overlay" id="topbar">
+      <div class="topbar__left">
+        <span class="badge" id="modeBadge">
+          <span class="badge__dot"></span>
+          <span id="modeBadgeText">LIVE</span>
+        </span>
+        <h1 class="title" id="title">webcam</h1>
+      </div>
+      <div class="topbar__right">
+        <button class="btn btn--ghost btn--live" id="goLiveBtn" type="button" aria-label="Go live" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 0 1 8-8m8 8a8 8 0 0 1-8 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="12" r="2.4" fill="currentColor"/></svg>
+          <span>Go live</span>
+        </button>
+        <button class="btn btn--ghost" id="recordingsBtn" type="button" aria-controls="drawer" aria-expanded="false" aria-label="Recordings">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10 9.5v5l4.5-2.5z" fill="currentColor"/></svg>
+          <span>Recordings</span>
+        </button>
+        <button class="btn btn--icon" id="pipBtn" type="button" aria-label="Picture in picture" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="12" y="11" width="6.5" height="4.5" fill="currentColor"/></svg>
+        </button>
+        <button class="btn btn--icon" id="fullscreenBtn" type="button" aria-label="Fullscreen">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <footer class="controls overlay" id="controls">
+      <div class="timeline" id="timeline" hidden>
+        <div class="timeline__heat" id="motionHeat" hidden title="Movement level — click to seek"></div>
+        <div class="timeline__track">
+          <div class="timeline__buffered" id="buffered"></div>
+          <div class="timeline__played" id="played"></div>
+          <div class="timeline__thumb" id="seekThumb"></div>
+          <input class="timeline__input" id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+        </div>
+      </div>
+      <div class="controls__row">
+        <div class="controls__group">
+          <button class="btn btn--icon" id="playBtn" type="button" aria-label="Play">
+            <svg class="i-play" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>
+            <svg class="i-pause" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/></svg>
+          </button>
+
+          <div class="volume" id="volumeWrap">
+            <button class="btn btn--icon" id="muteBtn" type="button" aria-label="Mute">
+              <svg class="i-vol" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16 9.5a3.5 3.5 0 0 1 0 5M18.5 7a7 7 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+              <svg class="i-muted" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="m16 10 4 4m0-4-4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </button>
+            <input class="volume__range" id="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volume">
+          </div>
+
+          <span class="clock" id="clock" hidden>0:00 / 0:00</span>
+        </div>
+
+        <div class="controls__group controls__group--center">
+          <span class="live-pill" id="livePill"><span class="live-pill__dot"></span>LIVE<span class="live-pill__viewers" id="viewers"></span></span>
+          <div class="moments" id="moments" hidden>
+            <button class="btn btn--icon btn--tiny" id="prevMoment" type="button" aria-label="Previous point of interest">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg>
+            </button>
+            <span class="moments__count" id="momentCount">Moments</span>
+            <button class="btn btn--icon btn--tiny" id="nextMoment" type="button" aria-label="Next point of interest">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="controls__group">
+          <button class="btn btn--ghost btn--speed" id="speedBtn" type="button" hidden aria-label="Playback speed">1&times;</button>
+          <button class="btn btn--icon" id="fsBtn2" type="button" aria-label="Fullscreen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"/></svg>
+          </button>
+        </div>
+      </div>
+    </footer>
+
+    <div class="drawer-scrim" id="scrim" hidden></div>
+    <aside class="drawer" id="drawer" aria-label="Recordings" aria-hidden="true">
+      <header class="drawer__head">
+        <div>
+          <h2 class="drawer__title">Recordings</h2>
+          <p class="drawer__sub" id="drawerSub">Loading&hellip;</p>
+        </div>
+        <div class="drawer__actions">
+          <button class="btn btn--icon" id="refreshBtn" type="button" aria-label="Refresh recordings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-.6 4M20 5v6h-6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="square"/></svg>
+          </button>
+          <button class="btn btn--icon" id="closeBtn" type="button" aria-label="Close recordings">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="square"/></svg>
+          </button>
+        </div>
+      </header>
+      <div class="drawer__list" id="recList"></div>
+    </aside>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

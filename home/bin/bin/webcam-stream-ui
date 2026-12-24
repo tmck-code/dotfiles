@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""Small web UI for webcam-stream.
+
+MediaMTX still does the streaming. This process only serves the player page and
+a recordings browser:
+
+  GET /                     the single-page UI
+  GET /api/config           MediaMTX endpoints for this request's host
+  GET /api/status           whether the live path is ready (via MediaMTX API)
+  GET /api/recordings       recordings in RECORD_DIR, newest first
+  GET /api/duration?name=   lazy duration/codec probe for a recording
+  GET /api/motion?name=     motion analysis (events + timeline bins), on demand
+  GET /api/play?name=       prepare a recording (converts HEVC to H.264 on demand)
+  GET /api/thumb?name=...   cached JPEG thumbnail for a recording
+  GET /media/<name>.mp4     recording with HTTP Range support
+
+Non-browser codecs (e.g. HEVC) are transcoded once into CACHE_DIR/proxies and
+served from there, so the browser gets a seekable H.264/AAC file.
+
+Config is read from the environment:
+  RECORD_DIR   recordings directory      (default ~/Videos/webcam)
+  PATH_NAME    MediaMTX path             (default cam)
+  UI_PORT      port to listen on         (default 8890)
+  HOST         bind address              (default 0.0.0.0)
+  MTX_API      MediaMTX control API      (default http://127.0.0.1:9997)
+  WHEP_BASE    override WHEP base URL    (default http://<request-host>:8889)
+  HLS_BASE     override HLS base URL     (default http://<request-host>:8888)
+  TRANSCODE_ENCODER  h264_nvenc | libx264 (default: auto-detect NVENC)
+  MOTION_HWACCEL     cuda | none        (default: auto-detect CUDA)
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+from urllib.request import urlopen
+
+ASSETS = Path(__file__).resolve().parent / "webcam-ui"
+RECORD_DIR = Path(os.environ.get("RECORD_DIR", Path.home() / "Videos" / "webcam")).expanduser()
+PATH_NAME = os.environ.get("PATH_NAME", "cam")
+UI_PORT = int(os.environ.get("UI_PORT", "8890"))
+BIND = os.environ.get("HOST", "0.0.0.0")
+MTX_API = os.environ.get("MTX_API", "http://127.0.0.1:9997").rstrip("/")
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "webcam-ui"
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\.mp4$")
+ASSET_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+}
+
+_media_cache: dict[tuple[str, int, int], dict] = {}
+_media_lock = threading.Lock()
+
+BROWSER_VIDEO_CODECS = {"h264", "vp8", "vp9", "av1"}
+BROWSER_AUDIO_CODECS = {"aac", "mp3", "opus", "vorbis", "flac"}
+
+_proxy_jobs: dict[str, dict] = {}
+_proxy_procs: dict[str, subprocess.Popen] = {}
+_jobs_lock = threading.Lock()
+
+
+def probe_media(path: Path) -> dict:
+    """Return duration + codecs for a file, cached by (path, mtime, size)."""
+    empty = {"duration": None, "video": None, "audio": None}
+    if not FFPROBE:
+        return empty
+    try:
+        stat = path.stat()
+    except OSError:
+        return empty
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _media_lock:
+        if key in _media_cache:
+            return _media_cache[key]
+    try:
+        out = subprocess.run(
+            [FFPROBE, "-v", "error", "-show_entries", "stream=codec_name,codec_type:format=duration",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=5, check=False,
+        ).stdout
+        data = json.loads(out or "{}")
+        streams = data.get("streams") or []
+        duration = None
+        try:
+            duration = float(data.get("format", {}).get("duration") or 0) or None
+        except (TypeError, ValueError):
+            duration = None
+        video = next((s.get("codec_name") for s in streams if s.get("codec_type") == "video"), None)
+        audio = next((s.get("codec_name") for s in streams if s.get("codec_type") == "audio"), None)
+        result = {"duration": duration, "video": video, "audio": audio}
+    except (OSError, ValueError, subprocess.SubprocessError, json.JSONDecodeError):
+        result = empty
+    with _media_lock:
+        _media_cache[key] = result
+    return result
+
+
+def cached_media(path: Path) -> dict | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    with _media_lock:
+        return _media_cache.get((str(path), stat.st_mtime_ns, stat.st_size))
+
+
+def probe_duration(path: Path) -> float | None:
+    return probe_media(path)["duration"]
+
+
+def needs_proxy(media: dict) -> bool:
+    video = media.get("video")
+    audio = media.get("audio")
+    if not video:
+        return False
+    if video not in BROWSER_VIDEO_CODECS:
+        return True
+    return bool(audio and audio not in BROWSER_AUDIO_CODECS)
+
+
+def detect_transcode_encoder() -> str | None:
+    override = os.environ.get("TRANSCODE_ENCODER")
+    if override:
+        return override
+    if not FFMPEG:
+        return None
+    try:
+        encoders = subprocess.run(
+            [FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True,
+            timeout=5, check=False,
+        ).stdout
+        if "h264_nvenc" in encoders and Path("/dev/nvidia0").exists():
+            return "h264_nvenc"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "libx264"
+
+
+TRANSCODE_ENCODER = detect_transcode_encoder()
+
+
+def detect_motion_hwaccel() -> str | None:
+    override = os.environ.get("MOTION_HWACCEL")
+    if override is not None:
+        return None if override.lower() in ("", "none", "off") else override
+    if not FFMPEG:
+        return None
+    try:
+        hwaccels = subprocess.run(
+            [FFMPEG, "-hide_banner", "-hwaccels"], capture_output=True, text=True,
+            timeout=5, check=False,
+        ).stdout
+        if "cuda" in hwaccels and Path("/dev/nvidia0").exists():
+            return "cuda"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+MOTION_HWACCEL = detect_motion_hwaccel()
+MOTION_DIR = CACHE_DIR / "motion"
+_motion_jobs: dict[str, dict] = {}
+_motion_procs: dict[str, subprocess.Popen] = {}
+_motion_lock = threading.Lock()
+_motion_sem = threading.Semaphore(2)
+
+
+def proxy_path(path: Path) -> Path:
+    stat = path.stat()
+    return CACHE_DIR / "proxies" / f"{path.stem}-{stat.st_mtime_ns}-{stat.st_size}.mp4"
+
+
+def actively_recording(path: Path) -> bool:
+    """A segment is still open if ffmpeg touched it within the last few seconds."""
+    try:
+        return time.time() - path.stat().st_mtime < 10
+    except OSError:
+        return False
+
+
+def _transcode(name: str, path: Path, dest: Path, job: dict) -> None:
+    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.mp4")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    duration = probe_media(path).get("duration") or 0
+    if TRANSCODE_ENCODER == "h264_nvenc":
+        video = ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "vbr", "-cq", "30", "-b:v", "0"]
+    else:
+        video = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "28"]
+    cmd = [
+        FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-progress", "pipe:1", "-nostats",
+        "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?",
+        *video, "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+        "-movflags", "+faststart", "-f", "mp4", str(tmp),
+    ]
+    tail: list[str] = []
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        with _jobs_lock:
+            _proxy_procs[name] = proc
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("out_time_us="):
+                try:
+                    done = int(line.split("=", 1)[1]) / 1_000_000
+                    if duration:
+                        job["progress"] = min(99.0, round(done / duration * 100, 1))
+                except ValueError:
+                    pass
+            elif line and not line.startswith(("out_time_ms=", "out_time=", "progress=", "frame=",
+                                               "fps=", "bitrate=", "total_size=", "speed=")):
+                tail.append(line)
+                del tail[:-5]
+        rc = proc.wait()
+        if rc == 0 and tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            job.update(status="done", progress=100.0)
+        else:
+            message = tail[-1] if tail else f"ffmpeg exited with status {rc}"
+            job.update(status="error", error=message[:300])
+    except (OSError, subprocess.SubprocessError) as exc:
+        job.update(status="error", error=str(exc)[:300])
+    finally:
+        with _jobs_lock:
+            _proxy_procs.pop(name, None)
+        tmp.unlink(missing_ok=True)
+
+
+def ensure_proxy(name: str, path: Path, dest: Path) -> dict:
+    with _jobs_lock:
+        job = _proxy_jobs.get(name)
+        if job and job["status"] in ("converting", "done"):
+            return job
+        job = {"status": "converting", "progress": 0.0, "error": None, "started": time.time()}
+        _proxy_jobs[name] = job
+    threading.Thread(target=_transcode, args=(name, path, dest, job), daemon=True).start()
+    return job
+
+
+def stop_proxies() -> None:
+    with _jobs_lock:
+        procs = list(_proxy_procs.values())
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+# ------------------------------------------------------------ motion analysis --
+def motion_cache_path(path: Path) -> Path:
+    stat = path.stat()
+    return MOTION_DIR / f"{path.stem}-{stat.st_mtime_ns}-{stat.st_size}.json"
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, int(len(ordered) * fraction)))]
+
+
+def summarise_motion(samples: list[tuple[float, float]], duration: float) -> dict:
+    values = [v for _, v in samples]
+    if not values or duration <= 0:
+        return {"version": 1, "duration": duration, "count": 0, "threshold": 0,
+                "bins": [], "events": []}
+
+    baseline = statistics.median(values)
+    mad = statistics.median([abs(v - baseline) for v in values]) or 0.5
+    threshold = max(2.5, baseline + max(5.0 * mad, baseline * 0.9))
+    scale = max(threshold * 2.0, _percentile(values, 0.97), 1.0)
+
+    n_bins = max(24, min(120, int(duration / 5) or 24))
+    bins = [0.0] * n_bins
+    for timestamp, value in samples:
+        index = min(n_bins - 1, max(0, int(timestamp / duration * n_bins)))
+        bins[index] = max(bins[index], min(1.0, value / scale))
+
+    events: list[dict] = []
+    current: dict | None = None
+    for timestamp, value in samples:
+        if value < threshold:
+            continue
+        if current and timestamp - current["end"] <= 3.0:
+            current["end"] = timestamp
+            current["peak"] = max(current["peak"], value)
+        else:
+            if current:
+                events.append(current)
+            current = {"start": timestamp, "end": timestamp, "peak": value}
+    if current:
+        events.append(current)
+
+    events = [
+        e for e in events
+        if (e["end"] - e["start"] >= 1.0 or e["peak"] >= threshold * 1.8)
+    ]
+    return {
+        "version": 1,
+        "duration": round(duration, 3),
+        "count": len(events),
+        "threshold": round(threshold, 3),
+        "bins": [round(b, 3) for b in bins],
+        "events": [
+            {"start": round(e["start"], 2), "end": round(e["end"], 2), "peak": round(e["peak"], 2)}
+            for e in events
+        ],
+    }
+
+
+def _analyse_motion(name: str, path: Path, dest: Path, job: dict) -> None:
+    tail: list[str] = []
+    try:
+        duration = probe_media(path).get("duration") or 0
+        with _motion_sem:
+            job["status"] = "analyzing"
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            cmd = [FFMPEG, "-hide_banner", "-loglevel", "error"]
+            if MOTION_HWACCEL:
+                cmd += ["-hwaccel", MOTION_HWACCEL]
+            cmd += [
+                "-i", str(path), "-map", "0:v:0", "-an",
+                "-vf", "fps=2,scale=160:-2,tblend=all_mode=difference,"
+                       "signalstats,metadata=mode=print:key=lavfi.signalstats.YAVG:file=-",
+                "-f", "null", "-",
+            ]
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
+            with _motion_lock:
+                _motion_procs[name] = proc
+
+            samples: list[tuple[float, float]] = []
+            timestamp: float | None = None
+            expected = duration * 2 if duration else 0
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                match = re.match(r"frame:\d+\s+pts:\d+\s+pts_time:([\d.]+)", line)
+                if match:
+                    timestamp = float(match.group(1))
+                    continue
+                if line.startswith("lavfi.signalstats.YAVG=") and timestamp is not None:
+                    try:
+                        samples.append((timestamp, float(line.split("=", 1)[1])))
+                    except ValueError:
+                        pass
+                    timestamp = None
+                    if expected:
+                        job["progress"] = min(99.0, round(len(samples) / expected * 100, 1))
+                    continue
+                if line:
+                    tail.append(line)
+                    del tail[:-5]
+            rc = proc.wait()
+
+        if rc != 0 or not samples:
+            message = tail[-1] if tail else f"ffmpeg exited with status {rc}"
+            job.update(status="error", error=message[:300])
+            return
+        if not duration:
+            duration = samples[-1][0]
+        result = summarise_motion(samples, duration)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(result))
+        job.update(status="done", progress=100.0)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        job.update(status="error", error=str(exc)[:300])
+    finally:
+        with _motion_lock:
+            _motion_procs.pop(name, None)
+
+
+def ensure_motion(name: str, path: Path, dest: Path) -> dict:
+    with _motion_lock:
+        job = _motion_jobs.get(name)
+        if job and job["status"] in ("queued", "analyzing", "done"):
+            return job
+        job = {"status": "queued", "progress": 0.0, "error": None, "started": time.time()}
+        _motion_jobs[name] = job
+    threading.Thread(target=_analyse_motion, args=(name, path, dest, job), daemon=True).start()
+    return job
+
+
+def stop_motion() -> None:
+    with _motion_lock:
+        procs = list(_motion_procs.values())
+    for proc in procs:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def thumb_path(path: Path) -> Path:
+    return CACHE_DIR / "thumbs" / f"{path.stem}-{path.stat().st_mtime_ns}.jpg"
+
+
+def make_thumb(path: Path) -> Path | None:
+    if not FFMPEG:
+        return None
+    dest = thumb_path(path)
+    if dest.exists():
+        return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    duration = probe_duration(path) or 0
+    seek = min(max(duration * 0.12, 0.5), 8.0)
+    tmp = dest.with_suffix(f".{os.getpid()}.{threading.get_ident()}.jpg")
+    try:
+        subprocess.run(
+            [FFMPEG, "-v", "error", "-ss", f"{seek:.2f}", "-i", str(path),
+             "-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "5", "-y", str(tmp)],
+            capture_output=True, timeout=12, check=False,
+        )
+        if tmp.exists() and tmp.stat().st_size > 0:
+            os.replace(tmp, dest)
+            return dest
+    except (OSError, subprocess.SubprocessError):
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return None
+
+
+def live_status() -> dict:
+    out: dict = {"ready": False, "readers": 0, "error": None}
+    try:
+        with urlopen(f"{MTX_API}/v3/paths/get/{quote(PATH_NAME)}", timeout=0.6) as resp:
+            data = json.load(resp)
+        readers = data.get("readers")
+        try:
+            reader_count = len(readers) if isinstance(readers, list) else int(readers or 0)
+        except (TypeError, ValueError):
+            reader_count = 0
+        out.update(
+            ready=bool(data.get("ready")),
+            readers=reader_count,
+            sourceReady=bool(data.get("source")),
+        )
+    except Exception as exc:  # noqa: BLE001 - status endpoint must never fail
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
+def fake_request_host(handler: BaseHTTPRequestHandler) -> str:
+    host = handler.headers.get("Host", "")
+    return host.split(":")[0] or "127.0.0.1"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "webcam-ui/1.0"
+
+    # ------------------------------------------------------------ responses ---
+    def _json(self, payload: dict | list, status: int = 200) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _file(self, path: Path, content_type: str, cache: str = "no-cache") -> None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            self._json({"error": "not found"}, 404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _recording(self, name: str) -> Path | None:
+        if not NAME_RE.match(name):
+            return None
+        path = RECORD_DIR / name
+        return path if path.is_file() else None
+
+    # ----------------------------------------------------------------- media ---
+    def _serve_media(self, path: Path, head_only: bool = False) -> None:
+        size = path.stat().st_size
+        start, end = 0, size - 1
+        status = HTTPStatus.OK
+        range_header = self.headers.get("Range")
+        if range_header:
+            match = re.match(r"bytes=(\d*)-(\d*)$", range_header.strip())
+            if match:
+                first, last = match.groups()
+                if first:
+                    start = int(first)
+                    end = int(last) if last else size - 1
+                elif last:
+                    start = max(0, size - int(last))
+                end = min(end, size - 1)
+                if start > end or start >= size:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                status = HTTPStatus.PARTIAL_CONTENT
+
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-cache")
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if head_only:
+            return
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # ---------------------------------------------------------------- routes ---
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._route(head_only=True)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._route(head_only=False)
+
+    def _route(self, head_only: bool) -> None:
+        parsed = urlparse(self.path)
+        route = parsed.path
+        query = parse_qs(parsed.query)
+
+        if route in ASSET_FILES:
+            filename, ctype = ASSET_FILES[route]
+            if not head_only:
+                self._file(ASSETS / filename, ctype)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.end_headers()
+            return
+
+        if route == "/api/config":
+            host = fake_request_host(self)
+            whep_base = os.environ.get("WHEP_BASE", f"http://{host}:8889").rstrip("/")
+            hls_base = os.environ.get("HLS_BASE", f"http://{host}:8888").rstrip("/")
+            self._json({
+                "path": PATH_NAME,
+                "live": {
+                    "whep": f"{whep_base}/{PATH_NAME}/whep",
+                    "hls": f"{hls_base}/{PATH_NAME}/index.m3u8",
+                    "player": f"{whep_base}/{PATH_NAME}",
+                },
+                "recordingsDir": str(RECORD_DIR),
+            })
+            return
+
+        if route == "/api/status":
+            self._json(live_status())
+            return
+
+        if route == "/api/recordings":
+            items = []
+            if RECORD_DIR.is_dir():
+                try:
+                    files = sorted(
+                        (p for p in RECORD_DIR.iterdir()
+                         if p.is_file() and p.suffix.lower() == ".mp4" and NAME_RE.match(p.name)),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )[:500]
+                except OSError:
+                    files = []
+                for index, path in enumerate(files):
+                    try:
+                        stat = path.stat()
+                    except OSError:
+                        continue
+                    media = cached_media(path) or {}
+                    duration = media.get("duration")
+                    active = index == 0 and actively_recording(path)
+                    items.append({
+                        "name": path.name,
+                        "url": f"/media/{quote(path.name)}",
+                        "thumb": f"/api/thumb?name={quote(path.name)}",
+                        "size": stat.st_size,
+                        "mtime": int(stat.st_mtime * 1000),
+                        "duration": round(duration, 3) if duration else None,
+                        "active": active,
+                    })
+            self._json({"dir": str(RECORD_DIR), "items": items})
+            return
+
+        if route == "/api/thumb":
+            name = (query.get("name") or [""])[0]
+            path = self._recording(name)
+            if not path:
+                self._json({"error": "not found"}, 404)
+                return
+            thumb = make_thumb(path)
+            if not thumb:
+                self._json({"error": "no thumbnail"}, 404)
+                return
+            self._file(thumb, "image/jpeg", cache="private, max-age=86400")
+            return
+
+        if route == "/api/duration":
+            name = (query.get("name") or [""])[0]
+            path = self._recording(name)
+            if not path:
+                self._json({"error": "not found"}, 404)
+                return
+            media = probe_media(path)
+            self._json({
+                "name": name,
+                "duration": media["duration"],
+                "video": media["video"],
+                "needsProxy": needs_proxy(media),
+            })
+            return
+
+        if route == "/api/motion":
+            name = (query.get("name") or [""])[0]
+            path = self._recording(name)
+            if not path:
+                self._json({"error": "not found"}, 404)
+                return
+            if actively_recording(path):
+                self._json({"status": "recording"})
+                return
+            try:
+                dest = motion_cache_path(path)
+            except OSError:
+                self._json({"status": "error", "message": "file disappeared"}, 404)
+                return
+            if dest.exists():
+                try:
+                    data = json.loads(dest.read_text())
+                    self._json({"status": "ready", **data})
+                    return
+                except (OSError, json.JSONDecodeError):
+                    dest.unlink(missing_ok=True)
+            job = ensure_motion(name, path, dest)
+            if job["status"] == "error":
+                self._json({"status": "error", "message": job.get("error") or "analysis failed"})
+            elif job["status"] == "done" and dest.exists():
+                data = json.loads(dest.read_text())
+                self._json({"status": "ready", **data})
+            else:
+                self._json({"status": "analyzing", "progress": job.get("progress") or 0})
+            return
+
+        if route == "/api/play":
+            name = (query.get("name") or [""])[0]
+            path = self._recording(name)
+            if not path:
+                self._json({"error": "not found"}, 404)
+                return
+            if actively_recording(path):
+                self._json({
+                    "status": "recording",
+                    "message": "This segment is still being recorded. Pick an older one, or try again once it closes.",
+                })
+                return
+            media = probe_media(path)
+            url = f"/media/{quote(name)}"
+            if not needs_proxy(media):
+                self._json({"status": "ready", "url": url, "proxy": False})
+                return
+            dest = proxy_path(path)
+            if dest.exists() and dest.stat().st_size > 0:
+                self._json({"status": "ready", "url": url, "proxy": True})
+                return
+            job = ensure_proxy(name, path, dest)
+            if job["status"] == "error":
+                self._json({"status": "error", "message": job.get("error") or "conversion failed"})
+            elif job["status"] == "done":
+                self._json({"status": "ready", "url": url, "proxy": True})
+            else:
+                self._json({
+                    "status": "converting",
+                    "progress": job.get("progress") or 0,
+                    "encoder": TRANSCODE_ENCODER,
+                })
+            return
+
+        if route.startswith("/media/"):
+            path = self._recording(route.removeprefix("/media/"))
+            if not path:
+                self._json({"error": "not found"}, 404)
+                return
+            media = probe_media(path)
+            if needs_proxy(media):
+                proxy = proxy_path(path)
+                if not proxy.exists():
+                    self._json({"error": "recording not prepared for playback"}, 409)
+                    return
+                path = proxy
+            self._serve_media(path, head_only=head_only)
+            return
+
+        if route == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.end_headers()
+            return
+
+        self._json({"error": "not found"}, 404)
+
+    def log_message(self, fmt: str, *args) -> None:
+        if os.environ.get("WEB_UI_VERBOSE"):
+            sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+
+def main() -> int:
+    if not ASSETS.is_dir():
+        print(f"webcam-stream-ui: assets directory missing: {ASSETS}", file=sys.stderr)
+        return 1
+
+    server = ThreadingHTTPServer((BIND, UI_PORT), Handler)
+    server.daemon_threads = True
+
+    def shutdown(_signum=None, _frame=None):
+        stop_proxies()
+        stop_motion()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, shutdown)
+    signal.signal(signal.SIGINT, shutdown)
+    print(f"webcam-stream-ui: http://{BIND}:{UI_PORT}/  recordings={RECORD_DIR}", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

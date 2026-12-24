@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Publish the webcam + mic to a local MediaMTX container, open the custom web
+# player in Chrome, and record HEVC segments to disk. Ctrl-C stops everything.
+#
+# Env overrides:
+#   CAM=/dev/video0  MIC=<pulse source>  SIZE=1280x720  FPS=30
+#   HOST_IP=<lan ip>  PATH_NAME=cam  ENC=nvenc|x264  UI_PORT=8890
+#   RECORD=1|0  RECORD_DIR=~/Videos/webcam  SEGMENT_SECS=600  RECORD_CQ=32
+#   NO_COLOR=1 to disable ANSI output
+#
+# Recording: a second encode (HEVC, fastest preset, constant quality) written
+# as fragmented MP4 segments named YYYY-MM-DD_HH-MM-SS.mp4. Fragmented MP4 stays
+# playable if the process dies mid-segment.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+
+# ---------------------------------------------------------------- logging ----
+if [[ -t 1 && -z "${NO_COLOR:-}" ]]; then
+  C_RESET=$'\e[0m'  C_DIM=$'\e[2m'   C_BOLD=$'\e[1m'
+  C_SEC=$'\e[1;35m'  C_INFO=$'\e[36m'  C_OK=$'\e[32m'  C_WARN=$'\e[33m'
+  C_ERR=$'\e[1;31m'  C_CMD=$'\e[34m'   C_KEY=$'\e[1;37m' C_VAL=$'\e[93m'
+else
+  C_RESET='' C_DIM='' C_BOLD='' C_SEC='' C_INFO='' C_OK='' C_WARN='' C_ERR='' C_CMD='' C_KEY='' C_VAL=''
+fi
+
+ts()      { printf '%s%s%s' "$C_DIM" "$(date +%H:%M:%S.%3N)" "$C_RESET"; }
+section() { printf '\n%s %s▶ %s%s\n' "$(ts)" "$C_SEC" "$*" "$C_RESET"; }
+info()    { printf '%s %s  ·%s %s\n' "$(ts)" "$C_INFO" "$C_RESET" "$*"; }
+ok()      { printf '%s %s  ✔%s %s\n' "$(ts)" "$C_OK" "$C_RESET" "$*"; }
+warn()    { printf '%s %s  ⚠ %s%s\n' "$(ts)" "$C_WARN" "$*" "$C_RESET" >&2; }
+err()     { printf '%s %s  ✖ %s%s\n' "$(ts)" "$C_ERR" "$*" "$C_RESET" >&2; }
+kv()      { printf '%s   %s%-10s%s %s%s%s\n' "$(ts)" "$C_KEY" "$1" "$C_RESET" "$C_VAL" "$2" "$C_RESET"; }
+hl()      { printf '%s%s%s' "$C_VAL" "$1" "$C_RESET"; }
+
+# Print a command (quoted, one arg per token) then run it.
+run() {
+  printf '%s %s  $%s' "$(ts)" "$C_CMD" "$C_RESET"
+  printf ' %q' "$@"; printf '\n'
+  "$@"
+}
+# Same, but for a long ffmpeg line: wrap at option boundaries for readability.
+run_pretty() {
+  printf '%s %s  $%s %s%s%s' "$(ts)" "$C_CMD" "$C_RESET" "$C_BOLD" "$1" "$C_RESET"
+  local a
+  for a in "${@:2}"; do
+    if [[ "$a" == -* ]]; then printf ' \\\n%s        %s%s%s' "$(ts)" "$C_CMD" "$a" "$C_RESET"
+    else printf ' %q' "$a"; fi
+  done
+  printf '\n'
+  "$@"
+}
+
+# ----------------------------------------------------------------- config ----
+section "Configuration"
+
+CAM="${CAM:-/dev/video0}"
+MIC="${MIC:-$(pactl get-default-source)}"
+SIZE="${SIZE:-1280x720}"
+FPS="${FPS:-30}"
+PATH_NAME="${PATH_NAME:-cam}"
+HOST_IP="${HOST_IP:-$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1); exit}')}"
+UI_PORT="${UI_PORT:-8890}"
+CONTAINER=mediamtx-webcam
+RECORD="${RECORD:-1}"
+RECORD_DIR="${RECORD_DIR:-$HOME/Videos/webcam}"
+SEGMENT_SECS="${SEGMENT_SECS:-600}"
+RECORD_CQ="${RECORD_CQ:-32}"   # higher = smaller file, lower quality
+
+if [[ -z "${ENC:-}" ]]; then
+  # (captured first: with pipefail, `grep -q` closing the pipe early makes ffmpeg "fail")
+  ENCODERS=$(ffmpeg -hide_banner -encoders 2>/dev/null || true)
+  if [[ "$ENCODERS" == *h264_nvenc* ]] && command -v nvidia-smi >/dev/null && [[ -e /dev/nvidia0 ]]; then
+    ENC=nvenc
+  else
+    ENC=x264
+  fi
+fi
+
+case "$ENC" in
+  nvenc)
+    VCODEC=(-c:v h264_nvenc -preset p1 -tune ll -bf 0 -b:v 4M)
+    RCODEC=(-c:v hevc_nvenc -preset p1 -tune hq -rc vbr -cq "$RECORD_CQ" -b:v 0 -tag:v hvc1)
+    ;;
+  x264)
+    VCODEC=(-c:v libx264 -preset veryfast -tune zerolatency -bf 0 -b:v 4M)
+    RCODEC=(-c:v libx264 -preset ultrafast -crf "$RECORD_CQ")
+    ;;
+  *) err "unknown ENC=$ENC (expected nvenc|x264)"; exit 1 ;;
+esac
+
+kv camera   "$CAM  (mjpeg ${SIZE} @ ${FPS}fps)"
+kv mic      "$MIC"
+kv encoder  "$ENC  (stream: ${VCODEC[1]} 4M, record: ${RCODEC[1]} cq $RECORD_CQ)"
+kv host     "$HOST_IP"
+kv path     "$PATH_NAME"
+kv ui       "http://$HOST_IP:$UI_PORT/"
+if [[ "$RECORD" == 1 ]]; then
+  kv record "$RECORD_DIR  (${SEGMENT_SECS}s segments, fragmented mp4)"
+else
+  kv record "disabled"
+fi
+
+[[ -e "$CAM" ]] || { err "camera device $CAM not found"; exit 1; }
+[[ -n "$HOST_IP" ]] || { err "could not determine LAN IP; set HOST_IP"; exit 1; }
+
+# ---------------------------------------------------------------- cleanup ----
+cleanup() {
+  local rc=$?
+  trap - INT TERM EXIT
+  section "Shutdown"
+  if [[ -n "${FFMPEG_PID:-}" ]] && kill -0 "$FFMPEG_PID" 2>/dev/null; then
+    info "stopping ffmpeg (pid $(hl "$FFMPEG_PID"))"
+    kill "$FFMPEG_PID" 2>/dev/null || true
+    wait "$FFMPEG_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${UI_PID:-}" ]] && kill -0 "$UI_PID" 2>/dev/null; then
+    info "stopping web UI (pid $(hl "$UI_PID"))"
+    kill "$UI_PID" 2>/dev/null || true
+    wait "$UI_PID" 2>/dev/null || true
+  fi
+  info "removing container $(hl "$CONTAINER")"
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+  if [[ "$RECORD" == 1 ]]; then
+    local n; n=$(find "$RECORD_DIR" -maxdepth 1 -name '*.mp4' 2>/dev/null | wc -l)
+    info "recordings in $(hl "$RECORD_DIR"): $(hl "$n") file(s)"
+  fi
+  ok "done"
+  exit "$rc"
+}
+trap cleanup INT TERM EXIT
+
+# ---------------------------------------------------------------- mediamtx ----
+section "MediaMTX container"
+
+if docker ps -a --format '{{.Names}}' | grep -qx "$CONTAINER"; then
+  warn "stale container $CONTAINER exists, removing"
+  run docker rm -f "$CONTAINER" >/dev/null
+fi
+# --network host so WebRTC ICE candidates advertise the real LAN IP.
+# MTX_API=yes enables the control API on :9997 (off by default); used to detect the stream.
+run docker run -d --name "$CONTAINER" --network host -e MTX_API=yes bluenviron/mediamtx:latest >/dev/null
+
+info "waiting for RTSP listener on :8554"
+for i in $(seq 1 50); do
+  if (exec 3<>/dev/tcp/127.0.0.1/8554) 2>/dev/null; then
+    ok "RTSP listener up after $(hl "$((i * 100))ms")"
+    break
+  fi
+  [[ $i -eq 50 ]] && { err "MediaMTX did not start; docker logs $CONTAINER"; exit 1; }
+  sleep 0.1
+done
+
+# ------------------------------------------------------------------ ffmpeg ----
+section "ffmpeg capture + publish"
+
+RECORD_OUT=()
+if [[ "$RECORD" == 1 ]]; then
+  run mkdir -p "$RECORD_DIR"
+  RECORD_OUT=(
+    -map 0:v -map 1:a "${RCODEC[@]}" -pix_fmt yuv420p
+    -force_key_frames "expr:gte(t,n_forced*$SEGMENT_SECS)"
+    -c:a libopus -b:a 64k -ar 48000 -ac 1
+    -f segment -segment_time "$SEGMENT_SECS" -reset_timestamps 1 -strftime 1
+    -segment_format mp4
+    -segment_format_options movflags=+frag_keyframe+empty_moov+default_base_moof
+    "$RECORD_DIR/%Y-%m-%d_%H-%M-%S.mp4"
+  )
+fi
+
+run_pretty ffmpeg -hide_banner -loglevel warning -nostats \
+  -f v4l2 -input_format mjpeg -framerate "$FPS" -video_size "$SIZE" -i "$CAM" \
+  -f pulse -i "$MIC" \
+  -map 0:v -map 1:a "${VCODEC[@]}" -g $((FPS * 2)) -pix_fmt yuv420p \
+  -c:a libopus -b:a 96k -ar 48000 -ac 2 \
+  -f rtsp "rtsp://127.0.0.1:8554/$PATH_NAME" \
+  "${RECORD_OUT[@]}" \
+  2> >(while IFS= read -r line; do warn "ffmpeg: $line"; done) &
+FFMPEG_PID=$!
+info "ffmpeg started, pid $(hl "$FFMPEG_PID")"
+
+# ------------------------------------------------------------------ player ----
+section "Player"
+
+# Custom UI server: player page, live status, recordings browser.
+UI_PID=""
+if (exec 3<>/dev/tcp/127.0.0.1/"$UI_PORT") 2>/dev/null; then
+  if curl -fsS --max-time 2 "http://127.0.0.1:$UI_PORT/api/config" >/dev/null 2>&1; then
+    ok "reusing existing web UI on :$UI_PORT"
+  else
+    err "port $UI_PORT is already in use by another process"
+    info "stop it or run with UI_PORT=<port>"
+    exit 1
+  fi
+else
+  info "starting web UI on port $(hl "$UI_PORT")"
+  python3 "$SCRIPT_DIR/webcam-stream-ui" &
+  UI_PID=$!
+  for i in $(seq 1 50); do
+    if (exec 3<>/dev/tcp/127.0.0.1/"$UI_PORT") 2>/dev/null; then
+      ok "web UI up after $(hl "$((i * 100))ms")"
+      break
+    fi
+    kill -0 "$UI_PID" 2>/dev/null || { err "web UI exited before listening on :$UI_PORT"; exit 1; }
+    [[ $i -eq 50 ]] && { err "web UI did not start on :$UI_PORT"; exit 1; }
+    sleep 0.1
+  done
+fi
+
+URL="http://$HOST_IP:$UI_PORT/"
+info "waiting for path $(hl "$PATH_NAME") to come online"
+for i in $(seq 1 100); do
+  resp=$(curl -s "http://127.0.0.1:9997/v3/paths/get/$PATH_NAME" 2>/dev/null || true)
+  if [[ "$resp" == *'"ready":true'* ]]; then
+    ok "stream online after $(hl "$((i * 200))ms")"
+    break
+  fi
+  kill -0 "$FFMPEG_PID" 2>/dev/null || { err "ffmpeg exited before the stream came online"; exit 1; }
+  if [[ $i -eq 100 ]]; then
+    err "stream never came online"
+    info "last API response: ${resp:-<none, is the API reachable on :9997?>}"
+    info "container log tail:"
+    docker logs --tail 15 "$CONTAINER" 2>&1 | while IFS= read -r line; do info "  $line"; done
+    exit 1
+  fi
+  sleep 0.2
+done
+
+kv webrtc "http://$HOST_IP:8889/$PATH_NAME"
+kv hls    "http://$HOST_IP:8888/$PATH_NAME"
+kv rtsp   "rtsp://$HOST_IP:8554/$PATH_NAME"
+run google-chrome-stable --new-window "$URL" >/dev/null 2>&1 &
+
+# ----------------------------------------------------------------- running ----
+section "Streaming"
+info "press $(hl Ctrl-C) to stop"
+if [[ "$RECORD" == 1 ]]; then
+  # Announce each new segment as it appears.
+  (
+    last=""
+    while kill -0 "$FFMPEG_PID" 2>/dev/null; do
+      newest=$(ls -t "$RECORD_DIR"/*.mp4 2>/dev/null | head -1 || true)
+      if [[ -n "$newest" && "$newest" != "$last" ]]; then
+        [[ -n "$last" ]] && ok "segment closed: $(hl "$(basename "$last")") ($(du -h "$last" | cut -f1))"
+        info "recording to $(hl "$(basename "$newest")")"
+        last="$newest"
+      fi
+      sleep 2
+    done
+  ) &
+fi
+
+wait "$FFMPEG_PID"
