@@ -2,8 +2,8 @@
 """Print the Samsung Smart Control 2016 button map shaped like the remote.
 
 Every remote button arrives as an EV_REL / REL_MISC event. This script draws
-the remote layout with the raw event values and the actions the uinput remapper
-runs for the four bottom app buttons.
+the remote layout with the raw event values and the actions the remapper runs
+for the app buttons and the volume/channel picture controls.
 
 Usage:
     python3 print_remote_mapping.py
@@ -208,6 +208,12 @@ def build_lines(colors: bool) -> list[str]:
     )
 
     canvas.put(35, 36, "S A M S U N G", FRAME_COLOR)
+    canvas.put(
+        38,
+        21,
+        "Vol +/-: brightness   Ch +/-: contrast",
+        ACTION_COLOR,
+    )
     return canvas.render()
 
 
