@@ -19,6 +19,7 @@ import hashlib
 import http.client
 import json
 import os
+import select
 import ssl
 import subprocess
 import sys
@@ -29,7 +30,6 @@ from evdev import ecodes as e
 
 REMOTE_NAME = "Smart Control 2016"
 DEBOUNCE_SECONDS = 0.8
-ADJUST_DEBOUNCE_SECONDS = 0.1
 
 NETFLIX = 243
 TV_PLUS = 180
@@ -46,6 +46,7 @@ VALUE_MIN = 0
 VALUE_MAX = 50
 BRIGHTNESS_STEP = 1
 CONTRAST_STEP = 1
+CACHE_TTL = 5.0
 
 REDSHIFT_STATE = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
@@ -81,6 +82,8 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
 class MonitorControl:
     def __init__(self, config_path=IPCONTROL_CONFIG):
         self.config_path = config_path
+        self.cache = {}
+        self.cache_time = {}
 
     def load_config(self):
         with open(self.config_path, encoding="utf-8") as handle:
@@ -209,19 +212,33 @@ class MonitorControl:
     def adjust(self, field, delta):
         config = self.load_config()
         method, param = self._field(field)
-        current_result, _ = self._call(
-            config,
-            method,
-            {"AccessToken": config["token"]},
+        now = time.monotonic()
+        stale = (
+            field not in self.cache
+            or now - self.cache_time.get(field, 0.0) > CACHE_TTL
         )
-        current = int(current_result[param])
+        if stale:
+            current_result, _ = self._call(
+                config,
+                method,
+                {"AccessToken": config["token"]},
+            )
+            current = int(current_result[param])
+        else:
+            current = self.cache[field]
         target = max(VALUE_MIN, min(VALUE_MAX, current + delta))
+        if target == current:
+            self.cache[field] = current
+            self.cache_time[field] = now
+            return current
         result, _ = self._call(
             config,
             method,
             {"AccessToken": config["token"], param: target},
         )
         new_value = int(result.get(param, target))
+        self.cache[field] = new_value
+        self.cache_time[field] = time.monotonic()
         print(f"monitor: {field} {current} -> {new_value}", flush=True)
         return new_value
 
@@ -341,43 +358,61 @@ def main():
 
         print(f"listening on {dev.path}", flush=True)
         try:
-            for ev in dev.read_loop():
-                if ev.type != e.EV_REL or ev.code != e.REL_MISC:
+            while True:
+                readable, _, _ = select.select([dev], [], [], 0.5)
+                if not readable:
                     continue
-                if ev.value not in handled:
+                try:
+                    events = list(dev.read())
+                except BlockingIOError:
                     continue
 
-                debounce = (
-                    ADJUST_DEBOUNCE_SECONDS
-                    if ev.value in display_actions
-                    else DEBOUNCE_SECONDS
-                )
+                brightness_delta = 0
+                contrast_delta = 0
                 now = time.monotonic()
-                previous = last_seen.get(ev.value)
-                last_seen[ev.value] = now
-                if previous is not None and now - previous < debounce:
-                    continue
+                for ev in events:
+                    if ev.type != e.EV_REL or ev.code != e.REL_MISC:
+                        continue
+                    if ev.value not in handled:
+                        continue
+                    if ev.value in display_actions:
+                        field, delta = display_actions[ev.value]
+                        if field == "brightness":
+                            brightness_delta += delta
+                        else:
+                            contrast_delta += delta
+                        continue
 
-                if ev.value in display_actions:
-                    field, delta = display_actions[ev.value]
+                    previous = last_seen.get(ev.value)
+                    last_seen[ev.value] = now
+                    if previous is not None and now - previous < DEBOUNCE_SECONDS:
+                        continue
+
+                    if ev.value == NETFLIX:
+                        run_detached(
+                            [
+                                "google-chrome-stable",
+                                "--new-tab",
+                                "https://www.youtube.com/",
+                            ]
+                        )
+                    elif ev.value == TV_PLUS:
+                        run_detached(["/home/freman/bin/ts-os", "switch"])
+                    elif ev.value == DISNEY:
+                        toggle_redshift()
+                    elif ev.value == MIC:
+                        run_detached(["i3lock", "-c", "000000"])
+
+                for field, delta in (
+                    ("brightness", brightness_delta),
+                    ("contrast", contrast_delta),
+                ):
+                    if delta == 0:
+                        continue
                     try:
                         monitor.adjust(field, delta)
                     except Exception as exc:
                         print(f"monitor adjust failed: {exc}", flush=True)
-                elif ev.value == NETFLIX:
-                    run_detached(
-                        [
-                            "google-chrome-stable",
-                            "--new-tab",
-                            "https://www.youtube.com/",
-                        ]
-                    )
-                elif ev.value == TV_PLUS:
-                    run_detached(["/home/freman/bin/ts-os", "switch"])
-                elif ev.value == DISNEY:
-                    toggle_redshift()
-                elif ev.value == MIC:
-                    run_detached(["i3lock", "-c", "000000"])
         except OSError as exc:
             print(f"remote disconnected: {exc}", flush=True)
             dev.close()
