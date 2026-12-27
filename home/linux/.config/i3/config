@@ -212,7 +212,7 @@ bindsym $mod+r mode "resize"
 # display a workspace bar & available system information
 bar {
   font pango:Operator Mono Book, FiraCode Nerd Font Propo 12
-  status_command $HOME/.config/i3status/i3status-gpu.sh
+  status_command $HOME/.config/i3status/i3status-bar.py
   colors {
     background #1c1c1c
     statusline #ffd7af

@@ -57,6 +57,12 @@ IPCONTROL_CONFIG = os.path.join(
     "samsung-remote",
     "ipcontrol.json",
 )
+PICTURE_STATE = os.path.join(
+    os.path.expanduser("~"),
+    ".cache",
+    "samsung-remote",
+    "picture.json",
+)
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -188,6 +194,32 @@ class MonitorControl:
             return "contrastControl", "contrast"
         raise ValueError(f"unknown field: {field}")
 
+    def _write_state(self):
+        directory = os.path.dirname(PICTURE_STATE)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        state = {}
+        try:
+            with open(PICTURE_STATE, encoding="utf-8") as handle:
+                existing = json.load(handle)
+            if isinstance(existing, dict):
+                state.update(existing)
+        except (OSError, ValueError):
+            pass
+        for field in ("brightness", "contrast"):
+            if field in self.cache:
+                state[field] = self.cache[field]
+        if "brightness" not in state or "contrast" not in state:
+            return
+        temp_path = f"{PICTURE_STATE}.{os.getpid()}.tmp"
+        fd = os.open(
+            temp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(temp_path, PICTURE_STATE)
+
     def get_value(self, field):
         config = self.load_config()
         method, param = self._field(field)
@@ -207,7 +239,11 @@ class MonitorControl:
             method,
             {"AccessToken": config["token"], param: target},
         )
-        return int(result.get(param, target))
+        new_value = int(result.get(param, target))
+        self.cache[field] = new_value
+        self.cache_time[field] = time.monotonic()
+        self._write_state()
+        return new_value
 
     def adjust(self, field, delta):
         config = self.load_config()
@@ -224,12 +260,13 @@ class MonitorControl:
                 {"AccessToken": config["token"]},
             )
             current = int(current_result[param])
+            self.cache[field] = current
+            self.cache_time[field] = now
         else:
             current = self.cache[field]
         target = max(VALUE_MIN, min(VALUE_MAX, current + delta))
         if target == current:
-            self.cache[field] = current
-            self.cache_time[field] = now
+            self._write_state()
             return current
         result, _ = self._call(
             config,
@@ -239,6 +276,7 @@ class MonitorControl:
         new_value = int(result.get(param, target))
         self.cache[field] = new_value
         self.cache_time[field] = time.monotonic()
+        self._write_state()
         print(f"monitor: {field} {current} -> {new_value}", flush=True)
         return new_value
 

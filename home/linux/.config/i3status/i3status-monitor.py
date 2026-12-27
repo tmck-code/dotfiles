@@ -12,6 +12,26 @@ CONFIG_PATH = os.path.join(
     "ipcontrol.json",
 )
 FALLBACK = "󰃟 ?  󰆕 ?"
+PICTURE_STATE = os.path.join(
+    os.path.expanduser("~"),
+    ".cache",
+    "samsung-remote",
+    "picture.json",
+)
+
+
+def write_state(brightness, contrast):
+    directory = os.path.dirname(PICTURE_STATE)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    temp_path = f"{PICTURE_STATE}.{os.getpid()}.tmp"
+    fd = os.open(
+        temp_path,
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+        0o600,
+    )
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"brightness": brightness, "contrast": contrast}, handle)
+    os.replace(temp_path, PICTURE_STATE)
 
 
 class PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -79,8 +99,18 @@ def main():
             contrast = rpc(connection, token, "contrastControl")["contrast"]
         finally:
             connection.close()
-        print(f"󰃟 {int(backlight)}  󰆕 {int(contrast)}")
+        brightness = int(backlight)
+        contrast = int(contrast)
+        try:
+            write_state(brightness, contrast)
+        except OSError:
+            pass
+        print(f"󰃟 {brightness}  󰆕 {contrast}")
     except Exception:
+        try:
+            write_state(None, None)
+        except OSError:
+            pass
         print(FALLBACK)
 
 
